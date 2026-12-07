@@ -1099,6 +1099,61 @@ static std::wstring SquirrelCurrent(const std::wstring& path) {
     return best.empty() ? path : best;
 }
 
+// A saved file path that isn't there anymore, looked for where it usually went: an app that updated itself
+// into a new version folder ("...\app-1.2.3\..."), or moved between the 32-bit and the 64-bit Program Files.
+// Only asked when the click is about to fail (the path was checked already), so it never slows down a normal
+// launch. Never looks at a path on the network (an offline share would hold the click). Returns empty when
+// nothing was found.
+static std::wstring RepairDeadPath(const std::wstring& path) {
+    if (path.empty() || PathOnNetwork(path)) return L"";
+    std::wstring best = SquirrelCurrent(path);
+    if (best != path && GetFileAttributesW(best.c_str()) != INVALID_FILE_ATTRIBUTES) return best;
+    static const wchar_t* kProg[] = {L"ProgramFiles(x86)", L"ProgramW6432", L"ProgramFiles"};
+    wchar_t dirs[3][MAX_PATH];
+    DWORD lens[3];
+    for (int i = 0; i < 3; i++) {
+        dirs[i][0] = 0;
+        lens[i] = GetEnvironmentVariableW(kProg[i], dirs[i], MAX_PATH);
+    }
+    for (int i = 0; i < 3; i++) {
+        if (!lens[i] || lens[i] >= MAX_PATH) continue;
+        std::wstring from(dirs[i], lens[i]);
+        if (path.size() <= from.size() || _wcsnicmp(path.c_str(), from.c_str(), from.size()) || path[from.size()] != L'\\')
+            continue;
+        std::wstring rest = path.substr(from.size());
+        for (int j = 0; j < 3; j++) {
+            if (j == i || !lens[j] || lens[j] >= MAX_PATH) continue;
+            std::wstring cand = std::wstring(dirs[j], lens[j]) + rest;
+            if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+        }
+        break;  // (it's under one of them: no need to test the others as the source)
+    }
+    return L"";
+}
+
+// Open a file / program by its path, letting Windows pick what it is (a folder, a document, a tool): with
+// ShellExecuteEx, so a path that isn't there fails quietly here instead of showing Windows' own
+// "Specific path is not existed" box. When it can be found again (a version folder that changed, a move
+// between the Program Files), that one is opened and remembered in place of the dead path (`fixed`, when given).
+static bool OpenByPath(std::wstring path, const wchar_t* args = nullptr, std::wstring* fixed = nullptr) {
+    if (path.empty()) return false;
+    bool gone = GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+    if (gone) {
+        std::wstring better = RepairDeadPath(path);
+        if (!better.empty()) path = better;
+    }
+    SHELLEXECUTEINFOW sei = {sizeof(sei)};
+    sei.lpVerb = L"open";
+    sei.lpFile = path.c_str();
+    sei.lpParameters = args;
+    sei.nShow = SW_SHOWNORMAL;
+    sei.fMask = SEE_MASK_ASYNCOK | SEE_MASK_NOASYNC;
+    BOOL ok = ShellExecuteExW(&sei);
+    Wh_Log(L"open %s: %s%s", path.c_str(), ok ? L"ok" : L"failed", gone ? L" (the saved path was gone)" : L"");
+    if (ok && gone && fixed) *fixed = path;
+    return ok != FALSE;
+}
+
 static void ResolvePin(Pin& p) {
     if (p.resolved) return;
     p.resolved = true;
@@ -6305,13 +6360,22 @@ static void Launch(const App& a, bool plain = false) {
     g_launch[a.key] = GetTickCount();
     for (auto* d : g_docks) Animate(*d);
     if (plain && WakeFromTray(a)) return;
-    std::wstring target;
     std::wstring exe = a.exe, packaged = a.aumid.empty() ? PackagedAumid(exe) : L"";
-    if (!a.lnk.empty()) target = a.lnk;
-    else if (!a.aumid.empty()) target = L"shell:AppsFolder\\" + a.aumid;
-    else if (!packaged.empty()) target = L"shell:AppsFolder\\" + packaged;
-    else target = NativePath(a.exe);
-    if (!target.empty()) ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    // A path that stopped existing would bring up Windows' "Specific path is not existed" box: it's checked
+    // and repaired first, and opened without the shell's own error dialog. The shortcut keeps its arguments
+    // and working folder, so it's preferred and never rewritten.
+    if (!a.lnk.empty()) {
+        OpenByPath(a.lnk);
+        return;
+    }
+    if (!a.aumid.empty() || !packaged.empty()) {
+        ShellExecuteW(nullptr, L"open", (L"shell:AppsFolder\\" + (!a.aumid.empty() ? a.aumid : packaged)).c_str(),
+                      nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    std::wstring target = NativePath(a.exe), fixed;
+    if (OpenByPath(target, a.args.empty() ? nullptr : a.args.c_str(), &fixed) && !fixed.empty() && fixed != target)
+        RememberFixedPath(target, fixed);
 }
 
 // Run as administrator: what to run, or empty when it doesn't apply (Store apps, File Explorer, anything
@@ -7982,7 +8046,19 @@ static void LaunchItem(const StartItem& it) {
     if (!it.file) NoteUsage(it.launch);
     std::wstring target = it.file ? NativePath(it.launch) : it.launch;
     // (a classic tool, .cpl or .msc, opens with its own default verb)
-    ShellExecuteW(nullptr, it.setting ? nullptr : L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (it.setting) {
+        ShellExecuteW(nullptr, nullptr, target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    // A file whose folder changed since the search answered: repaired, and opened without Windows' error box.
+    bool pinnedApp = !_wcsnicmp(target.c_str(), L"shell:", 6);
+    std::wstring fixed;
+    if (OpenByPath(target, nullptr, pinnedApp ? nullptr : &fixed) && !fixed.empty()) {
+        for (auto& f : g_start.files)
+            if (EqI(f.launch, it.launch)) f.launch = fixed;
+        for (auto& r : g_recent)
+            if (EqI(r.launch, it.launch)) r.launch = fixed;
+    }
 }
 
 // Safe mode has no item of its own: "Restart to advanced options" (shutdown /r /o) reaches it through Windows'
